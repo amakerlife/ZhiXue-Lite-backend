@@ -34,6 +34,9 @@ from flask_limiter.util import get_remote_address
 
 exam_bp = Blueprint("exam", __name__)
 
+ANSWERSHEET_EXTENSION = "webp"
+ANSWERSHEET_MIME = "image/webp"
+
 
 @dataclass
 class ResolvedStudentContext:
@@ -846,7 +849,7 @@ def generate_answersheet(exam_id, subject_id):
     school_id = resolved_context.school_id
 
     if s3.is_enabled():
-        key = f"answersheet/{exam_id}/{subject_id}/{student_id}.png"
+        key = f"answersheet/{exam_id}/{subject_id}/{student_id}.{ANSWERSHEET_EXTENSION}"
         if not s3.exists(key):
             try:
                 teacher_account = get_teacher(exam_id, school_id=school_id)
@@ -856,28 +859,28 @@ def generate_answersheet(exam_id, subject_id):
                 logger.exception("Failed to generate answer sheet")
                 return jsonify({"success": False, "message": "Unknown error occurred"}), 500
             buffer = BytesIO()
-            image.save(buffer, format="PNG")
-            s3.upload_bytes(key, buffer.getvalue(), content_type="image/png")
+            image.save(buffer, format="WEBP", quality=85, method=4)
+            s3.upload_bytes(key, buffer.getvalue(), content_type=ANSWERSHEET_MIME)
 
         want_download = request.args.get("download", "").lower() in ("1", "true")
         friendly_name = request.args.get("name") or "答题卡"
         url = s3.presign_get(
             key,
-            download_filename=f"{friendly_name}.png" if want_download else None,
-            content_type="image/png",
+            download_filename=f"{friendly_name}.{ANSWERSHEET_EXTENSION}" if want_download else None,
+            content_type=ANSWERSHEET_MIME,
         )
         return jsonify({"success": True, "url": url}), 200
 
     cache_dir = Path(__file__).parents[4] / "cache"
     os.makedirs(cache_dir, exist_ok=True)
-    filename = f"answersheet_{exam_id}_{subject_id}_{student_id}.png"
+    filename = f"answersheet_{exam_id}_{subject_id}_{student_id}.{ANSWERSHEET_EXTENSION}"
     file_path = os.path.join(cache_dir, filename)
 
     if os.path.exists(file_path):
         return send_file(
             file_path,
             download_name=filename,
-            mimetype="image/png"
+            mimetype=ANSWERSHEET_MIME
         )
 
     try:
@@ -888,10 +891,10 @@ def generate_answersheet(exam_id, subject_id):
         logger.exception("Failed to generate answer sheet")
         return jsonify({"success": False, "message": "Unknown error occurred"}), 500
 
-    image.save(file_path)
+    image.save(file_path, format="WEBP", quality=85, method=4)
 
     return send_file(
         file_path,
         download_name=filename,
-        mimetype="image/png"
+        mimetype=ANSWERSHEET_MIME
     )

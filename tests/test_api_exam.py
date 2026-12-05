@@ -164,7 +164,7 @@ def login_user(client, username="testuser", password="password123"):
 
 
 def answersheet_cache_path(exam_id, subject_id, student_id):
-    return Path(__file__).parents[1] / "cache" / f"answersheet_{exam_id}_{subject_id}_{student_id}.png"
+    return Path(__file__).parents[1] / "cache" / f"answersheet_{exam_id}_{subject_id}_{student_id}.webp"
 
 
 def mock_answersheet_image(mock_login_teacher):
@@ -2253,7 +2253,7 @@ def test_answersheet_self_ignores_name_without_school_id(
     try:
         response = client.get(f"/exam/{exam_with_scores.id}/subject/subject_001/answersheet?student_name=张三")
         assert response.status_code == 200
-        assert response.content_type == "image/png"
+        assert response.content_type == "image/webp"
         mock_get_teacher.assert_called_once_with(exam_with_scores.id, school_id=school.id)
         mock_teacher_session.process_answersheet.assert_called_once_with(
             "subject_001",
@@ -2350,7 +2350,7 @@ def test_answersheet_global_exam_with_other_school_id(
             f"?student_id={student.id}"
         )
         assert response.status_code == 200
-        assert response.content_type == "image/png"
+        assert response.content_type == "image/webp"
         mock_get_teacher.assert_called_once_with(exam.id, school_id=school1.id)
         mock_teacher_session.process_answersheet.assert_called_once_with(
             "subject_001",
@@ -2388,7 +2388,7 @@ def test_answersheet_self_ignores_other_student_param(
             "?student_id=other_student&school_id=other_school"
         )
         assert response.status_code == 200
-        assert response.content_type == "image/png"
+        assert response.content_type == "image/webp"
         mock_get_teacher.assert_called_once_with(exam_with_scores.id, school_id=school.id)
         mock_teacher_session.process_answersheet.assert_called_once_with(
             "subject_001",
@@ -2426,7 +2426,7 @@ def test_answersheet_self_ignores_student_name_param(
             f"?student_name=李四&school_id=other_school"
         )
         assert response.status_code == 200
-        assert response.content_type == "image/png"
+        assert response.content_type == "image/webp"
         mock_get_teacher.assert_called_once_with(exam_with_scores.id, school_id=school.id)
         mock_teacher_session.process_answersheet.assert_called_once_with(
             "subject_001",
