@@ -248,6 +248,24 @@ class Score(BaseDBClass):
     )
 
 
+class AnswerSheet(BaseDBClass):
+    """已存入 S3 的答题卡。本地模式直接检查文件。"""
+    __tablename__ = "answer_sheets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    exam_id: Mapped[str] = mapped_column(String(50), ForeignKey("exams.id", ondelete="CASCADE"))
+    student_id: Mapped[str] = mapped_column(String(50), ForeignKey("students.id", ondelete="CASCADE"))
+    school_id: Mapped[str] = mapped_column(String(50), ForeignKey("schools.id", ondelete="CASCADE"))
+    subject_id: Mapped[str] = mapped_column(String(50))
+    storage_key: Mapped[str] = mapped_column(String(255), index=True)
+    file_size: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("exam_id", "student_id", "school_id", "subject_id", name="uq_answer_sheets_subject"),
+    )
+
+
 class BackgroundTask(BaseDBClass):
     __tablename__ = "background_tasks"
 

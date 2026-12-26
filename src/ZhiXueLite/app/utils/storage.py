@@ -57,15 +57,18 @@ def upload_bytes(key: str, data: bytes, content_type: Optional[str] = None) -> N
     logger.debug(f"Uploaded object to S3: {key} ({len(data)} bytes)")
 
 
-def exists(key: str) -> bool:
-    """检查文件对象是否已存在"""
+def object_size(key: str) -> int | None:
+    """仅在对象不存在时返回 None，其他存储错误交由调用方处理。"""
     try:
-        get_client().head_object(Bucket=config.S3_BUCKET, Key=key)
-        return True
+        return get_client().head_object(Bucket=config.S3_BUCKET, Key=key)["ContentLength"]
     except ClientError as e:
         if e.response.get("Error", {}).get("Code", "") in ("404", "NoSuchKey", "NotFound"):
-            return False
+            return None
         raise
+
+
+def exists(key: str) -> bool:
+    return object_size(key) is not None
 
 
 def presign_get(
@@ -140,23 +143,23 @@ def stat_prefix(prefix: str) -> dict:
     return {"size": size, "count": count}
 
 
-def delete_keys(keys: list[str]) -> int:
-    """按 key 批量删除，每批最多 1000，返回成功删除数量"""
+def delete_keys(keys: list[str]) -> list[str]:
+    """按 key 批量删除，只返回存储服务确认删除的对象键。"""
     if not keys:
-        return 0
+        return []
     client = get_client()
-    deleted = 0
+    deleted = []
     for i in range(0, len(keys), 1000):
         batch = [{"Key": k} for k in keys[i: i + 1000]]
         resp = client.delete_objects(Bucket=config.S3_BUCKET, Delete={"Objects": batch})
-        deleted += len(resp.get("Deleted", []))
+        deleted.extend(obj["Key"] for obj in resp.get("Deleted", []))
         errors = resp.get("Errors", [])
         if errors:
             logger.warning(f"Failed to delete {len(errors)} objects in batch: {errors[:3]}")
     return deleted
 
 
-def delete_prefix(prefix: str) -> int:
-    """删除 prefix 下全部对象，返回删除数量"""
+def delete_prefix(prefix: str) -> list[str]:
+    """删除 prefix 下全部对象，返回确认删除的对象键"""
     keys = [o["key"] for o in list_objects(prefix)]
     return delete_keys(keys)

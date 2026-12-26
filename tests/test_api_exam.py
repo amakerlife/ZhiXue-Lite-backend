@@ -3,10 +3,10 @@
 
 测试考试列表端点，包括分页、权限、查询过滤等功能
 """
+import json
 import time
 from io import BytesIO
 from datetime import datetime
-from pathlib import Path
 from unittest.mock import patch, Mock
 import pytest
 from openpyxl import load_workbook
@@ -161,17 +161,6 @@ def login_user(client, username="testuser", password="password123"):
     })
     assert response.status_code == 200
     return response
-
-
-def answersheet_cache_path(exam_id, subject_id, student_id):
-    return Path(__file__).parents[1] / "cache" / f"answersheet_{exam_id}_{subject_id}_{student_id}.webp"
-
-
-def mock_answersheet_image(mock_login_teacher):
-    mock_teacher_session = Mock()
-    mock_teacher_session.process_answersheet.return_value = Image.new("RGB", (1, 1), "white")
-    mock_login_teacher.return_value = mock_teacher_session
-    return mock_teacher_session
 
 
 def test_exam_list_requires_login(client):
@@ -2230,50 +2219,34 @@ def test_answersheet_both_id_and_name_error(client, admin_user, exam_with_scores
     assert "不可同时指定" in data["message"]
 
 
-@patch("app.exam.routes.login_teacher_session")
-@patch("app.exam.routes.get_teacher")
-def test_answersheet_self_ignores_name_without_school_id(
-    mock_get_teacher,
-    mock_login_teacher,
-    client,
-    user_with_zhixue,
-    exam_with_scores,
-    teacher_account,
-    school
-):
-    """SELF 权限忽略 student_name，不需要客户端提供 school_id"""
-    cache_file = answersheet_cache_path(exam_with_scores.id, "subject_001", user_with_zhixue.zhixue_account_id)
-    cache_file.unlink(missing_ok=True)
-    mock_get_teacher.return_value = teacher_account
-    mock_teacher_session = mock_answersheet_image(mock_login_teacher)
-
+@pytest.mark.parametrize("query", [
+    "?student_name=张三",
+    "?student_id=other_student&school_id=other_school",
+    "?student_name=李四&school_id=other_school",
+])
+def test_answersheet_self_reads_only_own_cache(client, user_with_zhixue, exam_with_scores, tmp_path, query):
     login_user(client)
+    path = tmp_path / "sheet.webp"
+    url = f"/exam/{exam_with_scores.id}/subject/subject_001/answersheet{query}"
+    with (
+        patch("app.utils.answersheet_storage.s3.is_enabled", return_value=False),
+        patch("app.utils.answersheet_storage.answersheet_cache_path", return_value=path) as cache_path,
+        patch("app.exam.routes.get_teacher") as teacher,
+        patch("app.exam.routes.create_task") as create_task,
+    ):
+        assert client.get(url).status_code == 404
+        assert not path.exists()
+        cache_path.assert_called_once_with(exam_with_scores.id, "subject_001", user_with_zhixue.student_id)
+        Image.new("RGB", (1, 1), "white").save(path, "WEBP")
+        with client.get(url) as response:
+            assert response.status_code == 200
+            assert response.content_type == "image/webp"
+            assert response.data == path.read_bytes()
+        teacher.assert_not_called()
+        create_task.assert_not_called()
 
-    response = None
-    try:
-        response = client.get(f"/exam/{exam_with_scores.id}/subject/subject_001/answersheet?student_name=张三")
-        assert response.status_code == 200
-        assert response.content_type == "image/webp"
-        mock_get_teacher.assert_called_once_with(exam_with_scores.id, school_id=school.id)
-        mock_teacher_session.process_answersheet.assert_called_once_with(
-            "subject_001",
-            user_with_zhixue.zhixue_account_id
-        )
-    finally:
-        if response is not None:
-            response.close()
-        cache_file.unlink(missing_ok=True)
 
-
-@patch("app.exam.routes.login_teacher_session")
-@patch("app.exam.routes.get_teacher")
-def test_answersheet_global_exam_with_other_school_id(
-    mock_get_teacher,
-    mock_login_teacher,
-    client,
-    user_with_zhixue,
-    db
-):
+def test_answersheet_global_exam_with_other_school_id(client, user_with_zhixue, db):
     """GLOBAL 权限用户可指定非本人学校的答题卡，通过已有成绩数据推导学校"""
     # 创建两个学校
     school1 = School(id="school_ms_1", name="学校 1")
@@ -2336,106 +2309,109 @@ def test_answersheet_global_exam_with_other_school_id(
     db.session.add(global_user)
     db.session.commit()
 
-    cache_file = answersheet_cache_path(exam.id, "subject_001", user_with_zhixue.zhixue_account_id)
-    cache_file.unlink(missing_ok=True)
-    mock_get_teacher.return_value = Mock(cookie="fake_teacher_cookie")
-    mock_teacher_session = mock_answersheet_image(mock_login_teacher)
-
     login_user(client, username="global_answersheet_user", password="password123")
-
-    response = None
-    try:
-        response = client.get(
-            f"/exam/{exam.id}/subject/subject_001/answersheet"
-            f"?student_id={student.id}"
-        )
-        assert response.status_code == 200
-        assert response.content_type == "image/webp"
-        mock_get_teacher.assert_called_once_with(exam.id, school_id=school1.id)
-        mock_teacher_session.process_answersheet.assert_called_once_with(
-            "subject_001",
-            user_with_zhixue.zhixue_account_id
-        )
-    finally:
-        if response is not None:
-            response.close()
-        cache_file.unlink(missing_ok=True)
+    with (
+        patch("app.exam.routes.cached_answersheets", return_value={}) as cached,
+        patch("app.exam.routes.get_teacher") as teacher,
+    ):
+        response = client.get(f"/exam/{exam.id}/subject/subject_001/answersheet?student_id={student.id}")
+        assert response.status_code == 404
+        cached.assert_called_once_with(db.session, exam.id, student.id, school1.id, ["subject_001"])
+        teacher.assert_not_called()
 
 
-@patch("app.exam.routes.login_teacher_session")
-@patch("app.exam.routes.get_teacher")
-def test_answersheet_self_ignores_other_student_param(
-    mock_get_teacher,
-    mock_login_teacher,
-    client,
-    user_with_zhixue,
-    exam_with_scores,
-    teacher_account,
-    school
-):
-    """SELF 权限忽略其他 student_id，固定查看本人答题卡"""
-    cache_file = answersheet_cache_path(exam_with_scores.id, "subject_001", user_with_zhixue.zhixue_account_id)
-    cache_file.unlink(missing_ok=True)
-    mock_get_teacher.return_value = teacher_account
-    mock_teacher_session = mock_answersheet_image(mock_login_teacher)
+def test_answersheet_s3_read_and_batch(client, db, user_with_zhixue, exam_with_scores, school):
+    from app.database.models import AnswerSheet, BackgroundTask
 
     login_user(client)
+    exam_id, student_id = exam_with_scores.id, user_with_zhixue.student_id
+    base = f"/exam/{exam_id}"
+    common = dict(exam_id=exam_id, student_id=student_id, school_id=school.id)
+    for subject_id, name, value in [
+        ("hidden", "英语", "缺考"), ("total", "总分", "185"), ("sub", "合计", "0"),
+        ("empty", "历史", None), (" ", "物理", "55"), ("subject_002", "数学", "90"),
+    ]:
+        db.session.add(Score(**common, subject_id=subject_id, subject_name=name, score=value, class_name="一班"))
+    db.session.add(AnswerSheet(**common, subject_id="subject_001", storage_key="answersheet/one.webp", file_size=20))
+    db.session.commit()
+    with (
+        patch("app.exam.routes.s3.is_enabled", return_value=True),
+        patch("app.exam.routes.s3.get_client", side_effect=AssertionError("Unexpected S3 access")),
+        patch("app.exam.routes.s3.presign_get", return_value="signed") as sign,
+    ):
+        scores = client.get(f"{base}/score").get_json()["scores"]
+        assert [s["subject_id"] for s in scores if s["answersheet_generated"]] == ["subject_001"]
+        assert client.get(f"{base}/subject/subject_002/answersheet").status_code == 404
+        sign.assert_not_called()
+        result = client.get(f"{base}/subject/subject_001/answersheet?download=1&name=语文")
+        assert result.get_json()["url"] == "signed"
+        sign.assert_called_once_with("answersheet/one.webp", download_filename="语文.webp", content_type="image/webp")
 
-    response = None
-    try:
-        response = client.get(
-            f"/exam/{exam_with_scores.id}/subject/subject_001/answersheet"
-            "?student_id=other_student&school_id=other_school"
-        )
-        assert response.status_code == 200
-        assert response.content_type == "image/webp"
-        mock_get_teacher.assert_called_once_with(exam_with_scores.id, school_id=school.id)
-        mock_teacher_session.process_answersheet.assert_called_once_with(
-            "subject_001",
-            user_with_zhixue.zhixue_account_id
-        )
-    finally:
-        if response is not None:
-            response.close()
-        cache_file.unlink(missing_ok=True)
+        url = f"{base}/answersheets/batch"
+        response = client.post(url, json={"student_id": "student_002", "subjects": [{"subject_id": "hidden"}]})
+        assert response.status_code == 202
+        task = db.session.query(BackgroundTask).one()
+        params = json.loads(task.parameters)
+        assert params["student_id"] == student_id
+        assert params["subjects"] == [{"subject_id": "subject_002", "subject_name": "数学"}]
+        assert params["force_refresh"] is False
+
+        db.session.add(AnswerSheet(**common, subject_id="subject_002", storage_key="answersheet/two.webp", file_size=10))
+        db.session.commit()
+        hit = client.post(url, json={})
+        assert hit.status_code == 200 and "task_id" not in hit.get_json()
+        assert db.session.query(BackgroundTask).count() == 1
+        assert client.post(url, json={"force_refresh": "false"}).status_code == 400
+        refresh = client.post(url, json={"force_refresh": True})
+        assert refresh.status_code == 202
+        task = db.session.query(BackgroundTask).filter_by(uuid=refresh.get_json()["task_id"]).one()
+        params = json.loads(task.parameters)
+        assert params["force_refresh"] is True
+        assert {s["subject_id"] for s in params["subjects"]} == {"subject_001", "subject_002"}
+        assert db.session.query(AnswerSheet).count() == 2
 
 
-@patch("app.exam.routes.login_teacher_session")
-@patch("app.exam.routes.get_teacher")
-def test_answersheet_self_ignores_student_name_param(
-    mock_get_teacher,
-    mock_login_teacher,
-    client,
-    user_with_zhixue,
-    exam_with_scores,
-    teacher_account,
-    school
-):
-    """SELF 权限忽略 student_name 和 school_id，固定查看本人答题卡"""
-    cache_file = answersheet_cache_path(exam_with_scores.id, "subject_001", user_with_zhixue.zhixue_account_id)
-    cache_file.unlink(missing_ok=True)
-    mock_get_teacher.return_value = teacher_account
-    mock_teacher_session = mock_answersheet_image(mock_login_teacher)
+def test_answersheet_admin_stats_and_partial_delete(client, db, admin_user, exam_with_scores, school, zhixue_account):
+    from app.database.models import AnswerSheet
 
+    login_user(client, username="admin", password="adminpass")
+    for i in (1, 2):
+        db.session.add(AnswerSheet(
+            exam_id=exam_with_scores.id, student_id=zhixue_account.id, school_id=school.id,
+            subject_id=f"subject_00{i}", storage_key=f"answersheet/{i}.webp", file_size=10 * i,
+        ))
+    db.session.commit()
+    with (
+        patch("app.admin.routes.s3.is_enabled", return_value=True),
+        patch("app.admin.routes.s3.get_client", side_effect=AssertionError("Unexpected S3 access")),
+        patch("app.admin.routes.s3.stat_prefix", return_value={"size": 5, "count": 1}) as stats,
+        patch("app.admin.routes.s3.delete_prefix", return_value=["answersheet/1.webp"]),
+    ):
+        usage = client.get("/admin/storage/stats").get_json()["stats"]
+        assert usage["answersheet"] == {"size": 30, "count": 2}
+        assert usage["total"] == {"size": 35, "count": 3}
+        stats.assert_called_once_with("scoresheet/")
+        deleted = client.delete("/admin/storage/objects", json={"prefix": "answersheet/"})
+        assert deleted.get_json()["deleted"] == 1
+        assert db.session.query(AnswerSheet).one().storage_key == "answersheet/2.webp"
+
+
+def test_answersheet_batch_local_zero_score_and_all_cached(client, db, user_with_zhixue, exam_with_scores, tmp_path):
     login_user(client)
-
-    response = None
-    try:
-        response = client.get(
-            f"/exam/{exam_with_scores.id}/subject/subject_001/answersheet"
-            f"?student_name=李四&school_id=other_school"
-        )
-        assert response.status_code == 200
-        assert response.content_type == "image/webp"
-        mock_get_teacher.assert_called_once_with(exam_with_scores.id, school_id=school.id)
-        mock_teacher_session.process_answersheet.assert_called_once_with(
-            "subject_001",
-            user_with_zhixue.zhixue_account_id
-        )
-    finally:
-        if response is not None:
-            response.close()
-        cache_file.unlink(missing_ok=True)
+    db.session.query(Score).filter_by(subject_id="subject_002").update({"score": "0"})
+    db.session.commit()
+    url = f"/exam/{exam_with_scores.id}/answersheets/batch"
+    with (
+        patch("app.utils.answersheet_storage.s3.is_enabled", return_value=False),
+        patch("app.utils.answersheet_storage.answersheet_cache_path", side_effect=lambda e, s, u: tmp_path / s),
+    ):
+        (tmp_path / "subject_001").write_bytes(b"old")
+        response = client.post(url, json={})
+        assert response.status_code == 202
+        assert response.get_json()["subjects"] == [{"subject_id": "subject_002", "subject_name": "数学"}]
+        (tmp_path / "subject_002").write_bytes(b"new")
+        assert client.post(url, json={}).status_code == 200
+        assert client.post(url, json={"force_refresh": True}).get_json()["total"] == 2
 
 
 # get_exam_score 边界场景测试

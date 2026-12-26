@@ -2,9 +2,9 @@ from pathlib import Path
 from shutil import rmtree
 from flask import Blueprint, jsonify, request, session
 from flask_login import login_required, current_user, login_user
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from app.database import db
-from app.database.models import BackgroundTask, Exam, School, TaskStatus, ZhiXueStudentAccount, User
+from app.database.models import AnswerSheet, BackgroundTask, Exam, School, TaskStatus, ZhiXueStudentAccount, User
 from app.utils.paginate import paginate_query
 from app.utils import storage as s3
 from loguru import logger
@@ -274,7 +274,10 @@ def storage_stats():
     if not s3.is_enabled():
         return jsonify({"success": True, "enabled": False}), 200
 
-    answersheet = s3.stat_prefix("answersheet/")
+    count, size = db.session.execute(
+        select(func.count(AnswerSheet.id), func.coalesce(func.sum(AnswerSheet.file_size), 0))
+    ).one()
+    answersheet = {"count": count, "size": size}
     scoresheet = s3.stat_prefix("scoresheet/")
     total = {
         "size": answersheet["size"] + scoresheet["size"],
@@ -304,6 +307,16 @@ def storage_objects():
     return jsonify({"success": True, "enabled": True, "objects": objects}), 200
 
 
+def _forget_deleted_answersheets(keys: list[str]) -> int:
+    """仅移除 S3 确认已删除的记录，保留删除失败的科目。"""
+    sheets = [key for key in keys if key.startswith("answersheet/")]
+    if sheets:
+        for i in range(0, len(sheets), 1000):
+            db.session.execute(delete(AnswerSheet).where(AnswerSheet.storage_key.in_(sheets[i:i + 1000])))
+        db.session.commit()
+    return len(keys)
+
+
 @admin_bp.route("/storage/objects", methods=["DELETE"])
 def storage_delete():
     """
@@ -323,7 +336,7 @@ def storage_delete():
     if data.get("all") is True:
         deleted = 0
         for prefix in ["answersheet/", "scoresheet/"]:
-            deleted += s3.delete_prefix(prefix)
+            deleted += _forget_deleted_answersheets(s3.delete_prefix(prefix))
         return jsonify({"success": True, "message": f"已删除 {deleted} 个对象", "deleted": deleted}), 200
 
     # 单个
@@ -331,7 +344,7 @@ def storage_delete():
     if key:
         if not isinstance(key, str) or not key.startswith(("answersheet/", "scoresheet/")):
             return jsonify({"success": False, "message": "不允许删除该对象"}), 400
-        deleted = s3.delete_keys([key])
+        deleted = _forget_deleted_answersheets(s3.delete_keys([key]))
         return jsonify({"success": True, "message": f"已删除 {deleted} 个对象", "deleted": deleted}), 200
 
     # 前缀
@@ -341,7 +354,7 @@ def storage_delete():
             return jsonify({"success": False, "message": "不允许删除该前缀"}), 400
         if ".." in prefix:
             return jsonify({"success": False, "message": "无效的前缀"}), 400
-        deleted = s3.delete_prefix(prefix)
+        deleted = _forget_deleted_answersheets(s3.delete_prefix(prefix))
         return jsonify({"success": True, "message": f"已删除 {deleted} 个对象", "deleted": deleted}), 200
 
     return jsonify({"success": False, "message": "参数缺失"}), 400

@@ -20,6 +20,9 @@ def load_task_handlers() -> Dict[str, Any]:
         handlers["fetch_exam_details"] = exam_h.fetch_exam_details_handler
         handlers["fetch_school_exam_list"] = exam_h.fetch_school_exam_list_handler
 
+        import task_worker.handlers.answersheet as answersheet_h
+        handlers["generate_answersheets"] = answersheet_h.generate_answersheets_handler
+
         import task_worker.handlers.email as email_h
         handlers["send_verification_email"] = email_h.send_verification_email_handler
 

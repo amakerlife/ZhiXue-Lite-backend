@@ -7,7 +7,6 @@ from flask_login import login_required, current_user
 from functools import wraps
 import os
 import time
-from loguru import logger
 from openpyxl import Workbook
 from sqlalchemy import func, select
 from app.database import db
@@ -28,14 +27,12 @@ from app.models.exceptions import FailedToGetTeacherAccountError
 from app.models.teacher import login_teacher_session
 from app.task.repository import create_task
 from app.utils import storage as s3
+from app.utils.answersheet_storage import ANSWERSHEET_EXTENSION, ANSWERSHEET_MIME, cached_answersheets
 from app.utils.paginate import paginate_query
 from app import limiter
 from flask_limiter.util import get_remote_address
 
 exam_bp = Blueprint("exam", __name__)
-
-ANSWERSHEET_EXTENSION = "webp"
-ANSWERSHEET_MIME = "image/webp"
 
 
 @dataclass
@@ -592,11 +589,16 @@ def get_user_exam_score(exam_id):
             (Score.school_id == school_id)
         ).order_by(Score.sort)
         raw_scores = db.session.scalars(stmt).all()
+    cached = cached_answersheets(
+        db.session, exam_id, student_id, school_id,
+        (score.subject_id for score in raw_scores if _is_visible_answersheet_score(score)),
+    ) if school_id else {}
     scores = []
     for raw_score in raw_scores:
         scores.append({
             "subject_id": raw_score.subject_id,
             "subject_name": raw_score.subject_name,
+            "answersheet_generated": raw_score.subject_id in cached,
             "score": raw_score.score,
             "standard_score": raw_score.standard_score,
             "class_rank": raw_score.class_rank,
@@ -647,10 +649,130 @@ def get_user_exam_score(exam_id):
         "name": exam.name,
         "created_at": exam.created_at,
         "student_id": student_id,
+        "school_id": school_id,
         "scores": scores,
         "is_multi_school": is_multi_school,
         "schools": schools
     }), 200
+
+
+def _is_visible_answersheet_score(score: Score) -> bool:
+    """判断科目是否符合答题卡批量生成的自动隐藏规则。"""
+    subject_name = score.subject_name or ""
+    score_value = str(score.score or "")
+    return bool(
+        score.subject_id
+        and score.subject_id.strip()
+        and "总" not in subject_name
+        and "合计" not in subject_name
+        and score_value
+        and re.search(r"[0-9]", score_value)
+    )
+
+
+def _get_visible_answersheet_subjects(
+    exam_id: str,
+    student_id: str,
+    school_id: str,
+) -> list[dict[str, str]]:
+    scores = db.session.scalars(
+        select(Score)
+        .where(
+            (Score.exam_id == exam_id)
+            & (Score.student_id == student_id)
+            & (Score.school_id == school_id)
+        )
+        .order_by(Score.sort, Score.id)
+    ).all()
+
+    subjects: list[dict[str, str]] = []
+    seen_subject_ids: set[str] = set()
+    for score in scores:
+        if not _is_visible_answersheet_score(score):
+            continue
+        if score.subject_id in seen_subject_ids:
+            continue
+        seen_subject_ids.add(score.subject_id)
+        subjects.append({
+            "subject_id": score.subject_id,
+            "subject_name": score.subject_name,
+        })
+    return subjects
+
+
+def _is_answersheet_refresh() -> bool:
+    data = request.get_json(silent=True)
+    return isinstance(data, dict) and data.get("force_refresh") is True
+
+
+@exam_bp.route("/<string:exam_id>/answersheets/batch", methods=["POST"])
+@login_required
+@permission_required(PermissionType.VIEW_EXAM_DATA, "self")
+@limiter.limit("5 per 20 minutes", key_func=get_user_limit)
+@limiter.limit("30/day", key_func=get_user_limit)
+@limiter.limit("1 per 5 minutes", key_func=get_user_limit, exempt_when=lambda: not _is_answersheet_refresh())
+def generate_answersheets_batch(exam_id):
+    """创建批量生成指定学生本场考试答题卡的后台任务。"""
+    data = request.get_json(silent=True) if request.get_data() else {}
+    if not isinstance(data, dict) or not isinstance(data.get("force_refresh", False), bool):
+        return jsonify({"success": False, "message": "参数不合法"}), 400
+    if any(data.get(k) is not None and not isinstance(data[k], str)
+           for k in ("student_id", "student_name", "school_id")):
+        return jsonify({"success": False, "message": "学生或学校参数不合法"}), 400
+    force_refresh = _is_answersheet_refresh()
+
+    exam = db.session.scalar(select(Exam).where(Exam.id == exam_id))
+    if not exam:
+        return jsonify({"success": False, "message": "考试不存在或未被保存"}), 404
+
+    resolved_context, error_response = _resolve_exam_student_context(
+        exam,
+        data.get("student_id"),
+        data.get("student_name"),
+        data.get("school_id"),
+        require_school_id=True,
+    )
+    if error_response is not None:
+        return error_response
+    if resolved_context is None or resolved_context.school_id is None:
+        return jsonify({"success": False, "message": "未找到该学生成绩数据"}), 404
+
+    subjects = _get_visible_answersheet_subjects(
+        exam_id,
+        resolved_context.student_id,
+        resolved_context.school_id,
+    )
+    if not subjects:
+        return jsonify({"success": False, "message": "当前考试没有可生成的答题卡科目"}), 400
+
+    if not force_refresh:
+        cached = cached_answersheets(
+            db.session, exam_id, resolved_context.student_id, resolved_context.school_id,
+            (subject["subject_id"] for subject in subjects),
+        )
+        subjects = [subject for subject in subjects if subject["subject_id"] not in cached]
+        if not subjects:
+            return jsonify({"success": True, "total": 0, "subjects": [], "message": "答题卡已全部生成"}), 200
+
+    task = create_task(
+        task_type="generate_answersheets",
+        user_id=current_user.id,
+        parameters={
+            "exam_id": exam_id,
+            "student_id": resolved_context.student_id,
+            "school_id": resolved_context.school_id,
+            "subjects": subjects,
+            "force_refresh": force_refresh,
+        },
+        timeout=max(300, len(subjects) * 120),
+    )
+    return jsonify({
+        "success": True,
+        "task_id": task.uuid,
+        "total": len(subjects),
+        "subjects": subjects,
+        "message": "批量答题卡生成任务已创建，请通过任务 ID 查询进度",
+    }), 202
 
 
 @exam_bp.route("/<string:exam_id>/all-scores", methods=["GET"])
@@ -821,9 +943,7 @@ def generate_scoresheet(exam_id):
 @login_required
 @permission_required(PermissionType.VIEW_EXAM_DATA, "self")
 def generate_answersheet(exam_id, subject_id):
-    """
-    生成指定用户指定考试中指定科目的答题卡
-    """
+    """只读取已生成的答题卡。"""
     student_id = request.args.get("student_id", None)
     student_name = request.args.get("student_name", None)
     school_id = request.args.get("school_id", None)
@@ -848,20 +968,12 @@ def generate_answersheet(exam_id, subject_id):
     student_id = resolved_context.student_id
     school_id = resolved_context.school_id
 
-    if s3.is_enabled():
-        key = f"answersheet/{exam_id}/{subject_id}/{student_id}.{ANSWERSHEET_EXTENSION}"
-        if not s3.exists(key):
-            try:
-                teacher_account = get_teacher(exam_id, school_id=school_id)
-                teacher = login_teacher_session(teacher_account.cookie)
-                image = teacher.process_answersheet(subject_id, student_id)
-            except Exception:
-                logger.exception("Failed to generate answer sheet")
-                return jsonify({"success": False, "message": "Unknown error occurred"}), 500
-            buffer = BytesIO()
-            image.save(buffer, format="WEBP", quality=85, method=4)
-            s3.upload_bytes(key, buffer.getvalue(), content_type=ANSWERSHEET_MIME)
+    cached = cached_answersheets(db.session, exam_id, student_id, school_id, [subject_id]) if school_id else {}
+    key = cached.get(subject_id)
+    if not key:
+        return jsonify({"success": False, "message": "答题卡尚未生成，请先生成答题卡"}), 404
 
+    if s3.is_enabled():
         want_download = request.args.get("download", "").lower() in ("1", "true")
         friendly_name = request.args.get("name") or "答题卡"
         url = s3.presign_get(
@@ -871,30 +983,7 @@ def generate_answersheet(exam_id, subject_id):
         )
         return jsonify({"success": True, "url": url}), 200
 
-    cache_dir = Path(__file__).parents[4] / "cache"
-    os.makedirs(cache_dir, exist_ok=True)
-    filename = f"answersheet_{exam_id}_{subject_id}_{student_id}.{ANSWERSHEET_EXTENSION}"
-    file_path = os.path.join(cache_dir, filename)
-
-    if os.path.exists(file_path):
-        return send_file(
-            file_path,
-            download_name=filename,
-            mimetype=ANSWERSHEET_MIME
-        )
-
     try:
-        teacher_account = get_teacher(exam_id, school_id=school_id)
-        teacher = login_teacher_session(teacher_account.cookie)
-        image = teacher.process_answersheet(subject_id, student_id)
-    except Exception as e:
-        logger.exception("Failed to generate answer sheet")
-        return jsonify({"success": False, "message": "Unknown error occurred"}), 500
-
-    image.save(file_path, format="WEBP", quality=85, method=4)
-
-    return send_file(
-        file_path,
-        download_name=filename,
-        mimetype=ANSWERSHEET_MIME
-    )
+        return send_file(key, mimetype=ANSWERSHEET_MIME)
+    except FileNotFoundError:
+        return jsonify({"success": False, "message": "答题卡缓存已清除，请重新生成"}), 404
