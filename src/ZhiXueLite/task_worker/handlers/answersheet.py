@@ -8,7 +8,7 @@ from app.utils import storage as s3
 from app.utils.answersheet_storage import (
     answersheet_key, cached_answersheets, record_answersheet, save_answersheet_image,
 )
-from task_worker.handlers.exam import get_teacher
+from task_worker.handlers.exam import get_teacher, sync_teacher_session
 from task_worker.repository import update_task_progress
 
 
@@ -35,49 +35,69 @@ def generate_answersheets_handler(
         )
         session.commit()  # 在外部请求前释放查询事务
 
-    teacher = None
     total = len(subjects)
     counts = {"success": 0, "cached": 0, "failed": 0}
-    items = []
+    items = [{"subject_id": s["subject_id"], "subject_name": s["subject_name"]} for s in subjects]
+    pending = []
 
-    for index, subject in enumerate(subjects, start=1):
-        subject_id = subject["subject_id"]
-        item = {"subject_id": subject_id, "subject_name": subject["subject_name"]}
-        preparing_teacher = False
+    def finish(item: dict[str, str], status: str, error: Exception | None = None) -> None:
+        if error is not None:
+            session.rollback()
+            item["message"] = "获取答题卡失败"
+            logger.warning("Answer sheet task {} subject {} failed: {}", task_id, item["subject_id"], type(error).__name__)
+        item["status"] = status
+        counts[status] += 1
+        done = sum(counts.values())
+        message = f"已处理 {done}/{total} 科"
+        if done == total:
+            message = f"新生成 {counts['success']} 科，已缓存 {counts['cached']} 科，失败 {counts['failed']} 科"
+        update_task_progress(task_id, done * 100 // total, message)
+
+    # 先补录所有旧对象，避免教师登录失败阻断后续科目。结果保留原始顺序。
+    for item in items:
+        subject_id = item["subject_id"]
+        if subject_id in cached:
+            finish(item, "cached")
+            continue
+        if not remote or force_refresh:
+            pending.append(item)
+            continue
         try:
-            status = "cached"
-            if subject_id not in cached:
-                # 兼容部署前已存在的 WebP 和上传后登记失败的对象。
-                size = None
-                if remote and not force_refresh:
-                    size = s3.object_size(answersheet_key(exam_id, subject_id, student_id))
-                if not size:
-                    if teacher is None:
-                        # 所有科目共用一次登录。缓存全部命中时无需登录。
-                        preparing_teacher = True
-                        cookie = get_teacher(session, exam_id, school_id=school_id).cookie
-                        session.commit()
-                        teacher = login_teacher_session(cookie)
-                        preparing_teacher = False
-                    with teacher.process_answersheet(subject_id, student_id) as image:
-                        size = save_answersheet_image(image, exam_id, subject_id, student_id)
-                    status = "success"
+            size = s3.object_size(answersheet_key(exam_id, subject_id, student_id))
+            if not size:
+                pending.append(item)
+                continue
+            record_answersheet(session, exam_id, subject_id, student_id, school_id, size)
+        except Exception as exc:
+            finish(item, "failed", exc)
+        else:
+            finish(item, "cached")
+
+    if pending:
+        account = get_teacher(session, exam_id, school_id=school_id)
+        cookie = account.cookie
+        session.commit()
+        teacher = login_teacher_session(cookie)
+        sync_teacher_session(session, account, teacher)
+        session.commit()  # 单科失败回滚时保留已刷新的登录状态
+
+        for item in pending:
+            subject_id = item["subject_id"]
+            previous_cookie = teacher.get_cookie()
+            try:
+                with teacher.process_answersheet(subject_id, student_id) as image:
+                    size = save_answersheet_image(image, exam_id, subject_id, student_id)
                 if remote:
                     record_answersheet(session, exam_id, subject_id, student_id, school_id, size)
-        except Exception as exc:
-            session.rollback()
-            if preparing_teacher:
-                raise
-            status = "failed"
-            item["message"] = "获取答题卡失败"
-            logger.warning("Answer sheet task {} subject {} failed: {}", task_id, subject_id, type(exc).__name__)
+            except Exception as exc:
+                finish(item, "failed", exc)
+            else:
+                finish(item, "success")
 
-        counts[status] += 1
-        items.append({**item, "status": status})
-        message = f"已处理 {index}/{total} 科"
-        if index == total:
-            message = f"新生成 {counts['success']} 科，已缓存 {counts['cached']} 科，失败 {counts['failed']} 科"
-        update_task_progress(task_id, index * 100 // total, message)
+            # 获取单科答题卡时也可能续期，即便后续绘图或上传失败。
+            if teacher.get_cookie() != previous_cookie:
+                sync_teacher_session(session, account, teacher)
+                session.commit()
 
     outcome = "success"
     if counts["failed"]:

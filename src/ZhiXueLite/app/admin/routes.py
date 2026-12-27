@@ -307,14 +307,12 @@ def storage_objects():
     return jsonify({"success": True, "enabled": True, "objects": objects}), 200
 
 
-def _forget_deleted_answersheets(keys: list[str]) -> int:
-    """仅移除 S3 确认已删除的记录，保留删除失败的科目。"""
+def _forget_deleted_answersheets(keys: list[str]) -> None:
+    """逐批提交 S3 已确认的删除结果，后续请求失败时保留本批进度。"""
     sheets = [key for key in keys if key.startswith("answersheet/")]
     if sheets:
-        for i in range(0, len(sheets), 1000):
-            db.session.execute(delete(AnswerSheet).where(AnswerSheet.storage_key.in_(sheets[i:i + 1000])))
+        db.session.execute(delete(AnswerSheet).where(AnswerSheet.storage_key.in_(sheets)))
         db.session.commit()
-    return len(keys)
 
 
 @admin_bp.route("/storage/objects", methods=["DELETE"])
@@ -336,7 +334,7 @@ def storage_delete():
     if data.get("all") is True:
         deleted = 0
         for prefix in ["answersheet/", "scoresheet/"]:
-            deleted += _forget_deleted_answersheets(s3.delete_prefix(prefix))
+            deleted += len(s3.delete_prefix(prefix, on_deleted=_forget_deleted_answersheets))
         return jsonify({"success": True, "message": f"已删除 {deleted} 个对象", "deleted": deleted}), 200
 
     # 单个
@@ -344,7 +342,7 @@ def storage_delete():
     if key:
         if not isinstance(key, str) or not key.startswith(("answersheet/", "scoresheet/")):
             return jsonify({"success": False, "message": "不允许删除该对象"}), 400
-        deleted = _forget_deleted_answersheets(s3.delete_keys([key]))
+        deleted = len(s3.delete_keys([key], on_deleted=_forget_deleted_answersheets))
         return jsonify({"success": True, "message": f"已删除 {deleted} 个对象", "deleted": deleted}), 200
 
     # 前缀
@@ -354,7 +352,7 @@ def storage_delete():
             return jsonify({"success": False, "message": "不允许删除该前缀"}), 400
         if ".." in prefix:
             return jsonify({"success": False, "message": "无效的前缀"}), 400
-        deleted = _forget_deleted_answersheets(s3.delete_prefix(prefix))
+        deleted = len(s3.delete_prefix(prefix, on_deleted=_forget_deleted_answersheets))
         return jsonify({"success": True, "message": f"已删除 {deleted} 个对象", "deleted": deleted}), 200
 
     return jsonify({"success": False, "message": "参数缺失"}), 400

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.database.models import Exam, ExamSchool, Score, Student, UserExam, User, ZhiXueStudentAccount, ZhiXueTeacherAccount
 from app.models.student import login_student_session
 from app.models.exceptions import FailedToGetTeacherAccountError
-from app.models.teacher import login_teacher_session
+from app.models.teacher import ExtendedTeacherAccount, login_teacher_session
 from app.utils.crypto import decrypt, encrypt
 from task_worker.repository import update_task_progress
 from loguru import logger
@@ -27,6 +27,15 @@ def get_teacher(session: Session, exam_id: str, school_id: str | None = None) ->
     if teacher is None:
         raise FailedToGetTeacherAccountError(f"teacher not found for school_id: {school_id}")
     return teacher
+
+
+def sync_teacher_session(session: Session, account: ZhiXueTeacherAccount, teacher: ExtendedTeacherAccount) -> None:
+    """Worker 没有 Flask 应用上下文，登录状态更新后由调用方提交事务。"""
+    cookie = teacher.get_cookie()
+    if decrypt(account.cookie) != cookie:
+        account.cookie = encrypt(cookie)
+        account.login_method = teacher.get_session().cookies.get("login_method") or account.login_method
+        session.flush()
 
 
 def fetch_student_exam_list_handler(session: Session, task_id: int, user_id: int, parameters: dict[str, Any]):
@@ -148,12 +157,7 @@ def fetch_exam_details_handler(session: Session, task_id: int, user_id: int, par
             school_id = teacher_account.school_id
 
         teacher = login_teacher_session(teacher_account.cookie)
-        if decrypt(teacher_account.cookie) != teacher.get_cookie():
-            teacher_account.cookie = encrypt(teacher.get_cookie())
-            actual_method = teacher.get_session().cookies.get("login_method") or teacher_account.login_method
-            if teacher_account.login_method != actual_method:
-                teacher_account.login_method = actual_method
-            session.flush()
+        sync_teacher_session(session, teacher_account, teacher)
 
         if not exam:
             # 创建考试记录
@@ -266,12 +270,7 @@ def fetch_school_exam_list_handler(session: Session, task_id: int, user_id: int,
         update_task_progress(task_id, 10, "正在获取可用账号...")
         teacher_account = get_teacher(session, "", school_id)
         teacher = login_teacher_session(teacher_account.cookie)
-        if decrypt(teacher_account.cookie) != teacher.get_cookie():
-            teacher_account.cookie = encrypt(teacher.get_cookie())
-            actual_method = teacher.get_session().cookies.get("login_method") or teacher_account.login_method
-            if teacher_account.login_method != actual_method:
-                teacher_account.login_method = actual_method
-            session.flush()
+        sync_teacher_session(session, teacher_account, teacher)
 
         update_task_progress(task_id, 30, "正在拉取考试数据...")
         exams = teacher.get_exam_list(query_parameters)

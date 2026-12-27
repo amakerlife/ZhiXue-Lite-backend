@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Optional
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -143,8 +144,8 @@ def stat_prefix(prefix: str) -> dict:
     return {"size": size, "count": count}
 
 
-def delete_keys(keys: list[str]) -> list[str]:
-    """按 key 批量删除，只返回存储服务确认删除的对象键。"""
+def delete_keys(keys: list[str], *, on_deleted: Callable[[list[str]], None] | None = None) -> list[str]:
+    """只返回确认删除的对象键，每批成功后立即通知调用方。"""
     if not keys:
         return []
     client = get_client()
@@ -152,14 +153,17 @@ def delete_keys(keys: list[str]) -> list[str]:
     for i in range(0, len(keys), 1000):
         batch = [{"Key": k} for k in keys[i: i + 1000]]
         resp = client.delete_objects(Bucket=config.S3_BUCKET, Delete={"Objects": batch})
-        deleted.extend(obj["Key"] for obj in resp.get("Deleted", []))
+        confirmed = [obj["Key"] for obj in resp.get("Deleted", [])]
+        if confirmed and on_deleted is not None:
+            on_deleted(confirmed)
+        deleted.extend(confirmed)
         errors = resp.get("Errors", [])
         if errors:
             logger.warning(f"Failed to delete {len(errors)} objects in batch: {errors[:3]}")
     return deleted
 
 
-def delete_prefix(prefix: str) -> list[str]:
+def delete_prefix(prefix: str, *, on_deleted: Callable[[list[str]], None] | None = None) -> list[str]:
     """删除 prefix 下全部对象，返回确认删除的对象键"""
     keys = [o["key"] for o in list_objects(prefix)]
-    return delete_keys(keys)
+    return delete_keys(keys, on_deleted=on_deleted)

@@ -3,17 +3,23 @@ from unittest.mock import Mock, patch
 from PIL import Image
 import pytest
 
-from app.database.models import AnswerSheet
+from app.database.models import AnswerSheet, Exam, Student
 from app.utils.answersheet_storage import save_answersheet_image
+from app.utils.crypto import decrypt
 from task_worker.handlers import answersheet as handler
 
 
 @pytest.fixture
-def parameters():
+def parameters(db, test_school):
+    exam = Exam(id="exam-001", name="期末考试", created_at=1700000000000)
+    student = Student(id="student-001", name="张三", label="一班", no="001", number="10001")
+    db.session.add_all([exam, student])
+    db.session.commit()
+
     return {
-        "exam_id": "exam-001",
-        "student_id": "student-001",
-        "school_id": "school-001",
+        "exam_id": exam.id,
+        "student_id": student.id,
+        "school_id": test_school.id,
         "subjects": [
             {"subject_id": "subject-001", "subject_name": "语文"},
             {"subject_id": "subject-002", "subject_name": "数学"},
@@ -22,10 +28,12 @@ def parameters():
 
 
 @pytest.fixture
-def worker(monkeypatch):
+def worker(monkeypatch, test_teacher_account):
     teacher = Mock()
+    teacher.get_cookie.return_value = "fake_teacher_cookie"
+    teacher.get_session.return_value.cookies = {"login_method": "changyan"}
     teacher.process_answersheet.side_effect = lambda *_: Image.new("RGB", (1, 1), "white")
-    monkeypatch.setattr(handler, "get_teacher", Mock())
+    monkeypatch.setattr(handler, "get_teacher", Mock(wraps=handler.get_teacher))
     monkeypatch.setattr(handler, "login_teacher_session", Mock(return_value=teacher))
     monkeypatch.setattr(handler, "update_task_progress", Mock())
     monkeypatch.setattr(handler.s3, "is_enabled", lambda: True)
@@ -70,8 +78,59 @@ def test_lookup_timeout_does_not_overwrite_missing_records(db, worker, parameter
     result = handler.generate_answersheets_handler(db.session, 1, 2, parameters)
     assert result["outcome"] == "failed"
     assert result["failed"] == 2
+    handler.login_teacher_session.assert_not_called()
     handler.save_answersheet_image.assert_not_called()
     assert db.session.query(AnswerSheet).count() == 0
+
+
+def test_backfills_later_subject_before_login_failure(db, worker, parameters):
+    handler.s3.object_size.side_effect = [None, 42]
+    handler.login_teacher_session.side_effect = RuntimeError("login failed")
+    with pytest.raises(RuntimeError, match="login failed"):
+        handler.generate_answersheets_handler(db.session, 1, 2, parameters)
+    db.session.rollback()
+    sheet = db.session.query(AnswerSheet).one()
+    assert (sheet.subject_id, sheet.file_size) == ("subject-002", 42)
+    handler.save_answersheet_image.assert_not_called()
+
+
+def test_mixed_cache_preserves_subject_order_and_progress(db, worker, parameters):
+    handler.s3.object_size.side_effect = [None, 42]
+    result = handler.generate_answersheets_handler(db.session, 1, 2, parameters)
+    assert [(item["subject_id"], item["status"]) for item in result["items"]] == [
+        ("subject-001", "success"), ("subject-002", "cached"),
+    ]
+    assert result["success"] == result["cached"] == 1
+    worker.process_answersheet.assert_called_once_with("subject-001", parameters["student_id"])
+    assert [call.args[1] for call in handler.update_task_progress.call_args_list] == [50, 100]
+
+
+def test_teacher_refresh_survives_subject_failures(db, worker, parameters, test_teacher_account):
+    worker.get_cookie.return_value = "refreshed_cookie"
+    worker.get_session.return_value.cookies = {"login_method": "zhixue"}
+    worker.process_answersheet.side_effect = RuntimeError("subject failed")
+    result = handler.generate_answersheets_handler(db.session, 1, 2, parameters)
+    assert result["failed"] == 2
+    handler.login_teacher_session.assert_called_once()
+    db.session.rollback()
+    db.session.refresh(test_teacher_account)
+    assert decrypt(test_teacher_account.cookie) == "refreshed_cookie"
+    assert test_teacher_account.login_method == "zhixue"
+
+
+def test_teacher_refresh_during_failed_subject_is_saved(db, worker, parameters, test_teacher_account):
+    def refresh_then_fail(subject_id, student_id):
+        worker.get_cookie.return_value = "renewed_during_generation"
+        worker.get_session.return_value.cookies = {}
+        raise RuntimeError("drawing failed")
+
+    worker.process_answersheet.side_effect = refresh_then_fail
+    result = handler.generate_answersheets_handler(db.session, 1, 2, parameters)
+    assert result["failed"] == 2
+    db.session.rollback()
+    db.session.refresh(test_teacher_account)
+    assert decrypt(test_teacher_account.cookie) == "renewed_during_generation"
+    assert test_teacher_account.login_method == "changyan"
 
 
 def test_answersheet_rechecks_cache_without_logging_in(db, worker, parameters):

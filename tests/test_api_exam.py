@@ -2383,17 +2383,50 @@ def test_answersheet_admin_stats_and_partial_delete(client, db, admin_user, exam
     db.session.commit()
     with (
         patch("app.admin.routes.s3.is_enabled", return_value=True),
-        patch("app.admin.routes.s3.get_client", side_effect=AssertionError("Unexpected S3 access")),
+        patch("app.admin.routes.s3.get_client") as get_client,
         patch("app.admin.routes.s3.stat_prefix", return_value={"size": 5, "count": 1}) as stats,
-        patch("app.admin.routes.s3.delete_prefix", return_value=["answersheet/1.webp"]),
+        patch("app.admin.routes.s3.list_objects", return_value=[{"key": f"answersheet/{i}.webp"} for i in (1, 2)]),
     ):
         usage = client.get("/admin/storage/stats").get_json()["stats"]
         assert usage["answersheet"] == {"size": 30, "count": 2}
         assert usage["total"] == {"size": 35, "count": 3}
         stats.assert_called_once_with("scoresheet/")
+        get_client.assert_not_called()
+        get_client.return_value.delete_objects.return_value = {
+            "Deleted": [{"Key": "answersheet/1.webp"}],
+            "Errors": [{"Key": "answersheet/2.webp", "Code": "InternalError"}],
+        }
         deleted = client.delete("/admin/storage/objects", json={"prefix": "answersheet/"})
         assert deleted.get_json()["deleted"] == 1
         assert db.session.query(AnswerSheet).one().storage_key == "answersheet/2.webp"
+
+
+@pytest.mark.parametrize("request_data", [{"prefix": "answersheet/"}, {"all": True}])
+def test_answersheet_delete_commits_each_batch(client, db, admin_user, exam_with_scores, school, zhixue_account,
+                                              request_data):
+    from app.database.models import AnswerSheet
+
+    login_user(client, username="admin", password="adminpass")
+    keys = [f"answersheet/{i}.webp" for i in range(1001)]
+    # 每批取一个已登记的对象，其余模拟尚未补录的旧文件。
+    for i in (0, 1000):
+        db.session.add(AnswerSheet(
+            exam_id=exam_with_scores.id, student_id=zhixue_account.id, school_id=school.id,
+            subject_id=str(i), storage_key=keys[i], file_size=10,
+        ))
+    db.session.commit()
+    with (
+        patch("app.admin.routes.s3.is_enabled", return_value=True),
+        patch("app.admin.routes.s3.list_objects", return_value=[{"key": key} for key in keys]),
+        patch("app.admin.routes.s3.get_client") as get_client,
+    ):
+        get_client.return_value.delete_objects.side_effect = [
+            {"Deleted": [{"Key": key} for key in keys[:1000]]}, TimeoutError("second batch failed"),
+        ]
+        with pytest.raises(TimeoutError, match="second batch failed"):
+            client.delete("/admin/storage/objects", json=request_data)
+        db.session.rollback()
+        assert db.session.query(AnswerSheet).one().storage_key == keys[1000]
 
 
 def test_answersheet_batch_local_zero_score_and_all_cached(client, db, user_with_zhixue, exam_with_scores, tmp_path):
