@@ -25,12 +25,12 @@ dependencies = [
     "zhixuewang==1.5.1",
     "openpyxl==3.1.5",
     "pillow==13.0.0",
-    "psycopg[binary]==3.3.9",
+    "psycopg[binary]==3.3.11",
     "python-dotenv==1.2.4",
     "gunicorn==27.0.1",
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
     "boto3>=1.43",
-    "SQLAlchemy==2.1.8"
+    "SQLAlchemy==2.1.10"
 ]
 
 [project.optional-dependencies]
